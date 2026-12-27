@@ -23,6 +23,7 @@ import org.bukkit.metadata.MetadataValue;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -317,9 +318,33 @@ public class SleepManager implements Listener {
         unmarkSleeping(event.getPlayer());
     }
 
+    private static volatile Method timeSkipReasonMethod;
+    private static volatile boolean timeSkipReasonResolved = false;
+
+    private static String getTimeSkipReasonName(TimeSkipEvent event) {
+        if (!timeSkipReasonResolved) {
+            for (String candidate : new String[]{"getSkipReason", "getReason"}) {
+                try {
+                    timeSkipReasonMethod = event.getClass().getMethod(candidate);
+                    break;
+                } catch (NoSuchMethodException ignored) {}
+            }
+            timeSkipReasonResolved = true;
+        }
+        Method m = timeSkipReasonMethod;
+        if (m == null) return null;
+        try {
+            Object reason = m.invoke(event);
+            return reason != null ? reason.toString() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onVanillaTimeSkip(TimeSkipEvent event) {
-        if (event.getSkipReason() != TimeSkipEvent.SkipReason.NIGHT_SKIP) return;
+        if (animationTasks.containsKey(event.getWorld().getUID())) return;
+        if (!"NIGHT_SKIP".equalsIgnoreCase(getTimeSkipReasonName(event))) return;
         if (getSettings(event.getWorld()) != null) {
             // Let EvergreenEep handle night-skip so vanilla doesn't clear storms
             event.setCancelled(true);
