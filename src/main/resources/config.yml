@@ -11,7 +11,7 @@ allow-skip-storm: false
 
 messages:
   players-sleeping: '&8» &7%sleeping%/%required% sleeping to skip this night!'
-  night-skipped-title: '&7Night skipped!'
+  night-skipped-title: ''
   night-skipped-subtitle: ''
   storm-sleep-blocked: '&8» &cYou cannot sleep to skip a thunderstorm!'
 
