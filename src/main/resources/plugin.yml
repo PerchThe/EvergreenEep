@@ -1,0 +1,18 @@
+name: EvergreenEep
+version: '${project.version}'
+main: ever.green.eep.EvergreenEep
+api-version: '1.21'
+author: KayaLambrex
+softdepend: [PlaceholderAPI, GSit]
+
+commands:
+  evergreeneep:
+    description: Manage EvergreenEep
+    usage: /evergreeneep reload
+    aliases: [eepadmin]
+    permission: evergreeneep.admin
+
+permissions:
+  evergreeneep.admin:
+    description: Admin commands for EvergreenEep
+    default: op

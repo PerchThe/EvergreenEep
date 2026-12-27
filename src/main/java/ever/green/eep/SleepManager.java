@@ -1,0 +1,351 @@
+package ever.green.eep;
+
+import me.clip.placeholderapi.PlaceholderAPI;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.title.Title;
+import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
+import org.bukkit.Statistic;
+import org.bukkit.World;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerBedEnterEvent;
+import org.bukkit.event.player.PlayerBedLeaveEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.world.TimeSkipEvent;
+import org.bukkit.metadata.MetadataValue;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class SleepManager implements Listener {
+
+    private static final long NIGHT_START = 12542L;
+    private static final long NIGHT_END = 23460L;
+
+    public record WorldSettings(
+            boolean enabled,
+            double percentageRequired,
+            int minPlayers,
+            int skipDelaySeconds,
+            boolean resetTimeSinceRest
+    ) {}
+
+    private final EvergreenEep plugin;
+    private final Map<String, WorldSettings> worldSettings = new HashMap<>();
+    private final Map<UUID, Set<UUID>> sleepersByWorld = new ConcurrentHashMap<>();
+    private final Map<UUID, BukkitTask> pendingDelayTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, BukkitTask> animationTasks = new ConcurrentHashMap<>();
+
+    private int speedMin = 45;
+    private int speedMax = 170;
+    private String afkPlaceholder = "%jetsantiafkpro_isafk%";
+    private String afkPositive = "ᶻᶻᶻ";
+    private boolean mobNoTarget = true;
+    private boolean allowSkipStorm = false;
+
+    private String msgPlayersSleeping;
+    private String msgNightSkippedTitle;
+    private String msgNightSkippedSubtitle;
+    private String msgStormBlocked;
+
+    public SleepManager(EvergreenEep plugin) {
+        this.plugin = plugin;
+    }
+
+    public void loadConfig() {
+        worldSettings.clear();
+        var cfg = plugin.getConfig();
+        this.speedMin = cfg.getInt("animation.speed-min", 45);
+        this.speedMax = cfg.getInt("animation.speed-max", 170);
+        this.afkPlaceholder = cfg.getString("afk.placeholder", "%jetsantiafkpro_isafk%");
+        this.afkPositive = cfg.getString("afk.positive-value", "ᶻᶻᶻ");
+        this.mobNoTarget = cfg.getBoolean("mob-no-target", true);
+        this.allowSkipStorm = cfg.getBoolean("allow-skip-storm", false);
+
+        this.msgPlayersSleeping = cfg.getString("messages.players-sleeping", "&8» &7%sleeping%/%required% sleeping to skip this night!");
+        this.msgNightSkippedTitle = cfg.getString("messages.night-skipped-title", "&7Night skipped!");
+        this.msgNightSkippedSubtitle = cfg.getString("messages.night-skipped-subtitle", "");
+        this.msgStormBlocked = cfg.getString("messages.storm-sleep-blocked", "&8» &cYou cannot sleep to skip a thunderstorm!");
+
+        ConfigurationSection worldsSec = cfg.getConfigurationSection("worlds");
+        if (worldsSec != null) {
+            for (String worldName : worldsSec.getKeys(false)) {
+                ConfigurationSection w = worldsSec.getConfigurationSection(worldName);
+                if (w == null) continue;
+                worldSettings.put(worldName.toLowerCase(Locale.ENGLISH), new WorldSettings(
+                        w.getBoolean("enabled", true),
+                        w.getDouble("percentage-required", 0.15),
+                        w.getInt("min-players", 1),
+                        w.getInt("skip-delay-seconds", 3),
+                        w.getBoolean("reset-time-since-rest", true)
+                ));
+            }
+        }
+    }
+
+    public void shutdown() {
+        for (BukkitTask t : pendingDelayTasks.values()) t.cancel();
+        for (BukkitTask t : animationTasks.values()) t.cancel();
+        pendingDelayTasks.clear();
+        animationTasks.clear();
+        sleepersByWorld.clear();
+    }
+
+    public WorldSettings getSettings(World world) {
+        if (world == null) return null;
+        WorldSettings ws = worldSettings.get(world.getName().toLowerCase(Locale.ENGLISH));
+        return (ws != null && ws.enabled()) ? ws : null;
+    }
+
+    public boolean isNight(World world) {
+        if (world == null) return false;
+        long time = world.getTime() % 24000L;
+        long start = world.hasStorm() ? 12010L : NIGHT_START;
+        long end = world.hasStorm() ? 23991L : NIGHT_END;
+        return time >= start && time < end;
+    }
+
+    private boolean isExempt(Player player) {
+        if (player == null || !player.isOnline()) return true;
+        GameMode gm = player.getGameMode();
+        if (gm == GameMode.CREATIVE || gm == GameMode.SPECTATOR) return true;
+        for (MetadataValue mv : player.getMetadata("vanished")) {
+            if (mv.asBoolean()) return true;
+        }
+        if (afkPlaceholder != null && !afkPlaceholder.isEmpty()
+                && Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            try {
+                String val = PlaceholderAPI.setPlaceholders(player, afkPlaceholder);
+                if (val != null && val.contains(afkPositive)) return true;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    public int getRequiredSleepers(World world, WorldSettings ws) {
+        int eligible = 0;
+        for (Player p : world.getPlayers()) {
+            if (!isExempt(p)) eligible++;
+        }
+        int calc = (int) Math.ceil(eligible * ws.percentageRequired());
+        return Math.max(ws.minPlayers(), calc);
+    }
+
+    private Set<UUID> getWorldSleepers(World world) {
+        Set<UUID> set = sleepersByWorld.computeIfAbsent(world.getUID(), k -> ConcurrentHashMap.newKeySet());
+        // Prune offline / different-world players
+        set.removeIf(uid -> {
+            Player p = Bukkit.getPlayer(uid);
+            return p == null || !p.isOnline() || !p.getWorld().equals(world);
+        });
+        return set;
+    }
+
+    public boolean isPlayerSleeping(Player player) {
+        if (player == null) return false;
+        Set<UUID> set = sleepersByWorld.get(player.getWorld().getUID());
+        return set != null && set.contains(player.getUniqueId());
+    }
+
+    public void markSleeping(Player player) {
+        World world = player.getWorld();
+        WorldSettings ws = getSettings(world);
+        if (ws == null) return;
+        if (animationTasks.containsKey(world.getUID())) return;
+
+        // Only count sleeping during nighttime (works even during thunderstorms!)
+        if (!isNight(world)) return;
+
+        Set<UUID> sleepers = getWorldSleepers(world);
+        if (!sleepers.add(player.getUniqueId())) return;
+
+        int count = sleepers.size();
+        int required = getRequiredSleepers(world, ws);
+
+        if (msgPlayersSleeping != null && !msgPlayersSleeping.isEmpty()) {
+            Component msg = EvergreenEep.color(msgPlayersSleeping
+                    .replace("%sleeping%", String.valueOf(count))
+                    .replace("%required%", String.valueOf(required))
+                    .replace("%player%", player.getName()));
+            for (Player wp : world.getPlayers()) {
+                wp.sendMessage(msg);
+            }
+        }
+
+        if (count >= required) {
+            scheduleSkip(world, ws);
+        }
+    }
+
+    public void unmarkSleeping(Player player) {
+        if (player == null) return;
+        UUID pid = player.getUniqueId();
+        for (Map.Entry<UUID, Set<UUID>> entry : sleepersByWorld.entrySet()) {
+            if (entry.getValue().remove(pid)) {
+                World world = Bukkit.getWorld(entry.getKey());
+                if (world != null) {
+                    WorldSettings ws = getSettings(world);
+                    if (ws != null && entry.getValue().size() < getRequiredSleepers(world, ws)) {
+                        BukkitTask pending = pendingDelayTasks.remove(world.getUID());
+                        if (pending != null) pending.cancel();
+                    }
+                }
+            }
+        }
+    }
+
+    private void scheduleSkip(World world, WorldSettings ws) {
+        UUID wid = world.getUID();
+        if (pendingDelayTasks.containsKey(wid) || animationTasks.containsKey(wid)) return;
+
+        long delayTicks = Math.max(0L, ws.skipDelaySeconds() * 20L);
+        BukkitTask task = Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            pendingDelayTasks.remove(wid);
+            if (!isNight(world)) return;
+            Set<UUID> sleepers = getWorldSleepers(world);
+            if (sleepers.size() < getRequiredSleepers(world, ws)) return;
+            startNightSkipAnimation(world, ws, new ArrayList<>(sleepers));
+        }, delayTicks);
+        pendingDelayTasks.put(wid, task);
+    }
+
+    private void startNightSkipAnimation(World world, WorldSettings ws, List<UUID> participatingSleepers) {
+        UUID wid = world.getUID();
+        if (animationTasks.containsKey(wid)) return;
+
+        // Snapshot storm state so night-skip NEVER clears thunderstorms/rain when allow-skip-storm is false
+        final boolean wasStorm = world.hasStorm();
+        final boolean wasThundering = world.isThundering();
+        final int weatherDuration = world.getWeatherDuration();
+        final int thunderDuration = world.getThunderDuration();
+
+        int eligible = 0;
+        for (Player p : world.getPlayers()) {
+            if (!isExempt(p)) eligible++;
+        }
+        double ratio = eligible > 0 ? Math.min(1.0, (double) participatingSleepers.size() / eligible) : 1.0;
+        final long ticksPerStep = Math.max(speedMin, Math.round(speedMin + (speedMax - speedMin) * ratio));
+
+        BukkitTask anim = new BukkitRunnable() {
+            @Override
+            public void run() {
+                long cur = world.getTime() % 24000L;
+                if (cur < NIGHT_START || cur + ticksPerStep >= 24000L) {
+                    // Finish morning transition cleanly WITHOUT touching storm state
+                    world.setTime(0L);
+                    if (!allowSkipStorm) {
+                        if (wasStorm) {
+                            world.setStorm(true);
+                            world.setWeatherDuration(Math.max(weatherDuration, 200));
+                        }
+                        if (wasThundering) {
+                            world.setThundering(true);
+                            world.setThunderDuration(Math.max(thunderDuration, 200));
+                        }
+                    } else {
+                        world.setThundering(false);
+                        world.setStorm(false);
+                    }
+
+                    if (ws.resetTimeSinceRest()) {
+                        for (UUID uid : participatingSleepers) {
+                            Player p = Bukkit.getPlayer(uid);
+                            if (p != null && p.isOnline()) {
+                                p.setStatistic(Statistic.TIME_SINCE_REST, 0);
+                            }
+                        }
+                    }
+
+                    // Wake up bed sleepers & show title
+                    Title title = Title.title(
+                            EvergreenEep.color(msgNightSkippedTitle),
+                            EvergreenEep.color(msgNightSkippedSubtitle),
+                            Title.Times.times(Duration.ofMillis(250), Duration.ofMillis(1200), Duration.ofMillis(400))
+                    );
+                    for (Player wp : world.getPlayers()) {
+                        if (wp.isSleeping()) wp.wakeup(false);
+                        if (msgNightSkippedTitle != null && !msgNightSkippedTitle.isEmpty()) {
+                            wp.showTitle(title);
+                        }
+                    }
+
+                    sleepersByWorld.remove(wid);
+                    animationTasks.remove(wid);
+                    cancel();
+                    return;
+                }
+                world.setTime(cur + ticksPerStep);
+            }
+        }.runTaskTimer(plugin, 0L, 1L);
+
+        animationTasks.put(wid, anim);
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onBedEnter(PlayerBedEnterEvent event) {
+        Player player = event.getPlayer();
+        World world = player.getWorld();
+        WorldSettings ws = getSettings(world);
+        if (ws == null) return;
+
+        // Block daytime thunderstorm sleeping so storms can never be skipped by sleeping
+        if (!allowSkipStorm && !isNight(world) && world.isThundering()) {
+            event.setCancelled(true);
+            if (msgStormBlocked != null && !msgStormBlocked.isEmpty()) {
+                player.sendMessage(EvergreenEep.color(msgStormBlocked));
+            }
+            return;
+        }
+
+        if (event.getBedEnterResult() == PlayerBedEnterEvent.BedEnterResult.OK) {
+            markSleeping(player);
+        }
+    }
+
+    @EventHandler
+    public void onBedLeave(PlayerBedLeaveEvent event) {
+        unmarkSleeping(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onVanillaTimeSkip(TimeSkipEvent event) {
+        if (event.getSkipReason() != TimeSkipEvent.SkipReason.NIGHT_SKIP) return;
+        if (getSettings(event.getWorld()) != null) {
+            // Let EvergreenEep handle night-skip so vanilla doesn't clear storms
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onMobTarget(EntityTargetLivingEntityEvent event) {
+        if (!mobNoTarget) return;
+        if (event.getTarget() instanceof Player p && isPlayerSleeping(p)) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        unmarkSleeping(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onWorldChange(PlayerChangedWorldEvent event) {
+        unmarkSleeping(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onDeath(PlayerDeathEvent event) {
+        unmarkSleeping(event.getEntity());
+    }
+}
