@@ -26,7 +26,9 @@ public final class EvergreenEep extends JavaPlugin {
         getServer().getPluginManager().registerEvents(this.sleepManager, this);
 
         if (getServer().getPluginManager().getPlugin("GSit") != null) {
-            new GSitBridge(this, this.sleepManager).register();
+            GSitBridge bridge = new GSitBridge(this, this.sleepManager);
+            bridge.register();
+            this.sleepManager.setGSitBridge(bridge);
         } else {
             getLogger().info("GSit not found; running in bed-only mode.");
         }

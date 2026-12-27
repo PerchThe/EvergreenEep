@@ -42,6 +42,11 @@ public class SleepManager implements Listener {
     ) {}
 
     private final EvergreenEep plugin;
+    private GSitBridge gSitBridge;
+
+    public void setGSitBridge(GSitBridge gSitBridge) {
+        this.gSitBridge = gSitBridge;
+    }
     private final Map<String, WorldSettings> worldSettings = new HashMap<>();
     private final Map<UUID, Set<UUID>> sleepersByWorld = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> pendingDelayTasks = new ConcurrentHashMap<>();
@@ -267,14 +272,21 @@ public class SleepManager implements Listener {
                         }
                     }
 
-                    // Wake up bed sleepers & show title
+                    // Wake up bed sleepers & /eep (GSit) sleepers, and show title if configured
                     Title title = Title.title(
                             EvergreenEep.color(msgNightSkippedTitle),
                             EvergreenEep.color(msgNightSkippedSubtitle),
                             Title.Times.times(Duration.ofMillis(250), Duration.ofMillis(1200), Duration.ofMillis(400))
                     );
+                    Set<UUID> toWake = new HashSet<>(participatingSleepers);
+                    Set<UUID> currentSleepers = sleepersByWorld.get(wid);
+                    if (currentSleepers != null) toWake.addAll(currentSleepers);
+
                     for (Player wp : world.getPlayers()) {
                         if (wp.isSleeping()) wp.wakeup(false);
+                        if (gSitBridge != null && toWake.contains(wp.getUniqueId())) {
+                            gSitBridge.wakeUp(wp);
+                        }
                         if (msgNightSkippedTitle != null && !msgNightSkippedTitle.isEmpty()) {
                             wp.showTitle(title);
                         }
