@@ -48,6 +48,14 @@ public final class EvergreenEep extends JavaPlugin {
 
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+        if (command.getName().equalsIgnoreCase("honkshoo")) {
+            if (sender instanceof org.bukkit.entity.Player player) {
+                player.performCommand("lay");
+            } else {
+                sender.sendMessage(color("&8» &cOnly players can use this command!"));
+            }
+            return true;
+        }
         if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
             reloadConfig();
             sleepManager.loadConfig();
@@ -60,6 +68,7 @@ public final class EvergreenEep extends JavaPlugin {
 
     @Override
     public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+        if (command.getName().equalsIgnoreCase("honkshoo")) return Collections.emptyList();
         if (args.length == 1) return List.of("reload");
         return Collections.emptyList();
     }

@@ -11,6 +11,10 @@ commands:
     usage: /evergreeneep reload
     aliases: [eepadmin]
     permission: evergreeneep.admin
+  honkshoo:
+    description: Lay down to sleep
+    usage: /honkshoo
+    aliases: [honkmimimi]
 
 permissions:
   evergreeneep.admin:
