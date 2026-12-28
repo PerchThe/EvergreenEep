@@ -17,6 +17,7 @@ import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerBedEnterEvent;
 import org.bukkit.event.player.PlayerBedLeaveEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.TimeSkipEvent;
 import org.bukkit.metadata.MetadataValue;
@@ -32,6 +33,8 @@ public class SleepManager implements Listener {
 
     private static final long NIGHT_START = 12542L;
     private static final long NIGHT_END = 23460L;
+    private static final long STORM_NIGHT_START = 12010L;
+    private static final long STORM_NIGHT_END = 23991L;
 
     public record WorldSettings(
             boolean enabled,
@@ -47,10 +50,12 @@ public class SleepManager implements Listener {
     public void setGSitBridge(GSitBridge gSitBridge) {
         this.gSitBridge = gSitBridge;
     }
+
     private final Map<String, WorldSettings> worldSettings = new HashMap<>();
     private final Map<UUID, Set<UUID>> sleepersByWorld = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> pendingDelayTasks = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> animationTasks = new ConcurrentHashMap<>();
+    private BukkitTask recheckTask;
 
     private int speedMin = 45;
     private int speedMax = 170;
@@ -68,11 +73,55 @@ public class SleepManager implements Listener {
         this.plugin = plugin;
     }
 
+    public void startRecheckTask() {
+        if (this.recheckTask != null) {
+            this.recheckTask.cancel();
+        }
+        // Periodically re-evaluate active sleeping worlds so dynamic exempt transitions
+        // (AFK via PlaceholderAPI, vanish metadata) trigger threshold re-checks promptly.
+        this.recheckTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+            if (sleepersByWorld.isEmpty()) return;
+            for (UUID wid : new ArrayList<>(sleepersByWorld.keySet())) {
+                World world = Bukkit.getWorld(wid);
+                if (world == null) {
+                    sleepersByWorld.remove(wid);
+                    BukkitTask pending = pendingDelayTasks.remove(wid);
+                    if (pending != null) pending.cancel();
+                    continue;
+                }
+                recheckWorld(world);
+            }
+        }, 20L, 20L);
+    }
+
+    public void cancelActiveSkips() {
+        for (BukkitTask t : pendingDelayTasks.values()) t.cancel();
+        for (BukkitTask t : animationTasks.values()) t.cancel();
+        pendingDelayTasks.clear();
+        animationTasks.clear();
+        sleepersByWorld.clear();
+    }
+
     public void loadConfig() {
+        // Cleanly cancel any pending delay or active smooth skip animation on reload
+        cancelActiveSkips();
+
         worldSettings.clear();
         var cfg = plugin.getConfig();
-        this.speedMin = cfg.getInt("animation.speed-min", 45);
-        this.speedMax = cfg.getInt("animation.speed-max", 170);
+
+        int rawMin = cfg.getInt("animation.speed-min", 45);
+        int rawMax = cfg.getInt("animation.speed-max", 170);
+        if (rawMin <= 0) {
+            plugin.getLogger().warning("Invalid animation.speed-min (" + rawMin + "); clamping to 1 to prevent infinite loop.");
+            rawMin = 1;
+        }
+        if (rawMax < rawMin) {
+            plugin.getLogger().warning("Invalid animation.speed-max (" + rawMax + " < speed-min " + rawMin + "); clamping to " + rawMin + ".");
+            rawMax = rawMin;
+        }
+        this.speedMin = rawMin;
+        this.speedMax = rawMax;
+
         this.afkPlaceholder = cfg.getString("afk.placeholder", "%jetsantiafkpro_isafk%");
         this.afkPositive = cfg.getString("afk.positive-value", "ᶻᶻᶻ");
         this.mobNoTarget = cfg.getBoolean("mob-no-target", true);
@@ -88,11 +137,14 @@ public class SleepManager implements Listener {
             for (String worldName : worldsSec.getKeys(false)) {
                 ConfigurationSection w = worldsSec.getConfigurationSection(worldName);
                 if (w == null) continue;
+                double pct = Math.max(0.0, w.getDouble("percentage-required", 0.15));
+                int minPlayers = Math.max(1, w.getInt("min-players", 1));
+                int skipDelay = Math.max(0, w.getInt("skip-delay-seconds", 3));
                 worldSettings.put(worldName.toLowerCase(Locale.ENGLISH), new WorldSettings(
                         w.getBoolean("enabled", true),
-                        w.getDouble("percentage-required", 0.15),
-                        w.getInt("min-players", 1),
-                        w.getInt("skip-delay-seconds", 3),
+                        pct,
+                        minPlayers,
+                        skipDelay,
                         w.getBoolean("reset-time-since-rest", true)
                 ));
             }
@@ -100,11 +152,11 @@ public class SleepManager implements Listener {
     }
 
     public void shutdown() {
-        for (BukkitTask t : pendingDelayTasks.values()) t.cancel();
-        for (BukkitTask t : animationTasks.values()) t.cancel();
-        pendingDelayTasks.clear();
-        animationTasks.clear();
-        sleepersByWorld.clear();
+        if (this.recheckTask != null) {
+            this.recheckTask.cancel();
+            this.recheckTask = null;
+        }
+        cancelActiveSkips();
     }
 
     public WorldSettings getSettings(World world) {
@@ -116,8 +168,8 @@ public class SleepManager implements Listener {
     public boolean isNight(World world) {
         if (world == null) return false;
         long time = world.getTime() % 24000L;
-        long start = world.hasStorm() ? 12010L : NIGHT_START;
-        long end = world.hasStorm() ? 23991L : NIGHT_END;
+        long start = world.hasStorm() ? STORM_NIGHT_START : NIGHT_START;
+        long end = world.hasStorm() ? STORM_NIGHT_END : NIGHT_END;
         return time >= start && time < end;
     }
 
@@ -149,10 +201,10 @@ public class SleepManager implements Listener {
 
     private Set<UUID> getWorldSleepers(World world) {
         Set<UUID> set = sleepersByWorld.computeIfAbsent(world.getUID(), k -> ConcurrentHashMap.newKeySet());
-        // Prune offline / different-world players
+        // Prune offline / different-world / exempt players
         set.removeIf(uid -> {
             Player p = Bukkit.getPlayer(uid);
-            return p == null || !p.isOnline() || !p.getWorld().equals(world);
+            return p == null || !p.isOnline() || !p.getWorld().equals(world) || isExempt(p);
         });
         return set;
     }
@@ -164,6 +216,8 @@ public class SleepManager implements Listener {
     }
 
     public void markSleeping(Player player) {
+        if (player == null || isExempt(player)) return;
+
         World world = player.getWorld();
         WorldSettings ws = getSettings(world);
         if (ws == null) return;
@@ -200,13 +254,38 @@ public class SleepManager implements Listener {
             if (entry.getValue().remove(pid)) {
                 World world = Bukkit.getWorld(entry.getKey());
                 if (world != null) {
-                    WorldSettings ws = getSettings(world);
-                    if (ws != null && entry.getValue().size() < getRequiredSleepers(world, ws)) {
-                        BukkitTask pending = pendingDelayTasks.remove(world.getUID());
-                        if (pending != null) pending.cancel();
-                    }
+                    recheckWorld(world);
                 }
             }
+        }
+    }
+
+    private void recheckWorld(World world) {
+        if (world == null) return;
+        UUID wid = world.getUID();
+        if (animationTasks.containsKey(wid)) return;
+
+        WorldSettings ws = getSettings(world);
+        if (ws == null || !isNight(world)) {
+            BukkitTask pending = pendingDelayTasks.remove(wid);
+            if (pending != null) pending.cancel();
+            sleepersByWorld.remove(wid);
+            return;
+        }
+
+        Set<UUID> sleepers = getWorldSleepers(world);
+        if (sleepers.isEmpty()) {
+            BukkitTask pending = pendingDelayTasks.remove(wid);
+            if (pending != null) pending.cancel();
+            return;
+        }
+
+        int required = getRequiredSleepers(world, ws);
+        if (sleepers.size() >= required) {
+            scheduleSkip(world, ws);
+        } else {
+            BukkitTask pending = pendingDelayTasks.remove(wid);
+            if (pending != null) pending.cancel();
         }
     }
 
@@ -219,7 +298,7 @@ public class SleepManager implements Listener {
             pendingDelayTasks.remove(wid);
             if (!isNight(world)) return;
             Set<UUID> sleepers = getWorldSleepers(world);
-            if (sleepers.size() < getRequiredSleepers(world, ws)) return;
+            if (sleepers.isEmpty() || sleepers.size() < getRequiredSleepers(world, ws)) return;
             startNightSkipAnimation(world, ws, new ArrayList<>(sleepers));
         }, delayTicks);
         pendingDelayTasks.put(wid, task);
@@ -235,18 +314,26 @@ public class SleepManager implements Listener {
         final int weatherDuration = world.getWeatherDuration();
         final int thunderDuration = world.getThunderDuration();
 
+        // Support smooth animation during storm-night ticks (12010..12541) without instant snapping
+        final long startTime = world.getTime() % 24000L;
+        final long nightStart = (wasStorm || (startTime >= STORM_NIGHT_START && startTime < NIGHT_START))
+                ? STORM_NIGHT_START
+                : NIGHT_START;
+
         int eligible = 0;
         for (Player p : world.getPlayers()) {
             if (!isExempt(p)) eligible++;
         }
         double ratio = eligible > 0 ? Math.min(1.0, (double) participatingSleepers.size() / eligible) : 1.0;
-        final long ticksPerStep = Math.max(speedMin, Math.round(speedMin + (speedMax - speedMin) * ratio));
+        final long safeMin = Math.max(1L, speedMin);
+        final long safeMax = Math.max(safeMin, speedMax);
+        final long ticksPerStep = Math.max(1L, Math.round(safeMin + (safeMax - safeMin) * ratio));
 
         BukkitTask anim = new BukkitRunnable() {
             @Override
             public void run() {
                 long cur = world.getTime() % 24000L;
-                if (cur < NIGHT_START || cur + ticksPerStep >= 24000L) {
+                if (cur < nightStart || cur + ticksPerStep >= 24000L) {
                     // Finish morning transition cleanly WITHOUT touching storm state
                     world.setTime(0L);
                     if (!allowSkipStorm) {
@@ -355,10 +442,10 @@ public class SleepManager implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onVanillaTimeSkip(TimeSkipEvent event) {
-        if (animationTasks.containsKey(event.getWorld().getUID())) return;
         if (!"NIGHT_SKIP".equalsIgnoreCase(getTimeSkipReasonName(event))) return;
         if (getSettings(event.getWorld()) != null) {
-            // Let EvergreenEep handle night-skip so vanilla doesn't clear storms
+            // Always cancel vanilla NIGHT_SKIP in managed worlds (including during our smooth skip animation)
+            // so vanilla never double-skips a full day or clears storms early.
             event.setCancelled(true);
         }
     }
@@ -373,16 +460,42 @@ public class SleepManager implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        unmarkSleeping(event.getPlayer());
+        Player player = event.getPlayer();
+        World world = player.getWorld();
+        unmarkSleeping(player);
+        // Re-check next tick once the player is fully removed from world.getPlayers()
+        Bukkit.getScheduler().runTask(plugin, () -> recheckWorld(world));
     }
 
     @EventHandler
     public void onWorldChange(PlayerChangedWorldEvent event) {
-        unmarkSleeping(event.getPlayer());
+        Player player = event.getPlayer();
+        unmarkSleeping(player);
+        recheckWorld(event.getFrom());
+        recheckWorld(player.getWorld());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onGameModeChange(PlayerGameModeChangeEvent event) {
+        Player player = event.getPlayer();
+        GameMode nextMode = event.getNewGameMode();
+        if (nextMode == GameMode.CREATIVE || nextMode == GameMode.SPECTATOR) {
+            unmarkSleeping(player);
+        }
+        // Re-check next tick once player.getGameMode() reflects the new mode
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!player.isOnline()) return;
+            if (isExempt(player)) {
+                unmarkSleeping(player);
+            }
+            recheckWorld(player.getWorld());
+        });
     }
 
     @EventHandler
     public void onDeath(PlayerDeathEvent event) {
-        unmarkSleeping(event.getEntity());
+        Player player = event.getEntity();
+        unmarkSleeping(player);
+        recheckWorld(player.getWorld());
     }
 }

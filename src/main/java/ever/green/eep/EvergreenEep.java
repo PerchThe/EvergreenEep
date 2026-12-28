@@ -22,6 +22,7 @@ public final class EvergreenEep extends JavaPlugin {
         saveDefaultConfig();
         this.sleepManager = new SleepManager(this);
         this.sleepManager.loadConfig();
+        this.sleepManager.startRecheckTask();
 
         getServer().getPluginManager().registerEvents(this.sleepManager, this);
 
