@@ -55,6 +55,7 @@ public class SleepManager implements Listener {
     private final Map<UUID, Set<UUID>> sleepersByWorld = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> pendingDelayTasks = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> animationTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> strawBedEnterTimes = new ConcurrentHashMap<>();
     private BukkitTask recheckTask;
 
     private int speedMin = 45;
@@ -408,13 +409,42 @@ public class SleepManager implements Listener {
         }
 
         if (event.getBedEnterResult() == PlayerBedEnterEvent.BedEnterResult.OK) {
+            if (event.getBed() != null && "STRAW_BED".equals(event.getBed().getType().name())) {
+                strawBedEnterTimes.put(player.getUniqueId(), System.currentTimeMillis());
+            }
             markSleeping(player);
         }
     }
 
     @EventHandler
     public void onBedLeave(PlayerBedLeaveEvent event) {
-        unmarkSleeping(event.getPlayer());
+        Player player = event.getPlayer();
+        Long enteredAt = strawBedEnterTimes.remove(player.getUniqueId());
+        if (enteredAt != null) {
+            long elapsed = System.currentTimeMillis() - enteredAt;
+            if (elapsed < 1500L) {
+                StringBuilder trace = new StringBuilder();
+                int added = 0;
+                for (StackTraceElement el : Thread.currentThread().getStackTrace()) {
+                    String cn = el.getClassName();
+                    if (cn.startsWith("java.") || cn.startsWith("jdk.") || cn.startsWith("sun.")
+                            || cn.equals(SleepManager.class.getName())) {
+                        continue;
+                    }
+                    if (added > 0) trace.append(" <- ");
+                    trace.append(cn).append(".").append(el.getMethodName()).append(":").append(el.getLineNumber());
+                    if (++added >= 12) break;
+                }
+                plugin.getLogger().warning("[StrawBedDebug] " + player.getName()
+                        + " left STRAW_BED after " + elapsed + "ms"
+                        + " (world=" + player.getWorld().getName()
+                        + ", time=" + (player.getWorld().getTime() % 24000L)
+                        + ", sleepingIgnored=" + player.isSleepingIgnored()
+                        + ", bedNow=" + (event.getBed() != null ? event.getBed().getType() : "null")
+                        + ") trace: " + trace);
+            }
+        }
+        unmarkSleeping(player);
     }
 
     private static volatile Method timeSkipReasonMethod;
