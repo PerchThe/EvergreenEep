@@ -7,6 +7,10 @@ import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Statistic;
 import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Bed;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -55,7 +59,7 @@ public class SleepManager implements Listener {
     private final Map<UUID, Set<UUID>> sleepersByWorld = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> pendingDelayTasks = new ConcurrentHashMap<>();
     private final Map<UUID, BukkitTask> animationTasks = new ConcurrentHashMap<>();
-    private final Map<UUID, Long> strawBedEnterTimes = new ConcurrentHashMap<>();
+    private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private BukkitTask recheckTask;
 
     private int speedMin = 45;
@@ -409,42 +413,75 @@ public class SleepManager implements Listener {
         }
 
         if (event.getBedEnterResult() == PlayerBedEnterEvent.BedEnterResult.OK) {
-            if (event.getBed() != null && "STRAW_BED".equals(event.getBed().getType().name())) {
-                strawBedEnterTimes.put(player.getUniqueId(), System.currentTimeMillis());
-            }
             markSleeping(player);
         }
     }
 
-    @EventHandler
-    public void onBedLeave(PlayerBedLeaveEvent event) {
+    /**
+     * Workaround for UniverseSpigot 26.3-dev bug where LivingEntity.tick()'s checkBedExists()
+     * rejects STRAW_BED on the very next tick after entering, ejecting the player and shattering
+     * the straw bed. Cancels ONLY the bogus tick-based checkBedExists() wake-up while both halves
+     * of the STRAW_BED are still intact and the player is alive & not spectating. Legitimate exits
+     * (Leave Bed button, morning/night-skip wakeup, taking damage, dying, or breaking the bed)
+     * continue to work normally.
+     */
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onStrawBedFalseWakeup(PlayerBedLeaveEvent event) {
+        Block bed = event.getBed();
+        if (bed == null || !"STRAW_BED".equals(bed.getType().name())) return;
+
         Player player = event.getPlayer();
-        Long enteredAt = strawBedEnterTimes.remove(player.getUniqueId());
-        if (enteredAt != null) {
-            long elapsed = System.currentTimeMillis() - enteredAt;
-            if (elapsed < 1500L) {
-                StringBuilder trace = new StringBuilder();
-                int added = 0;
-                for (StackTraceElement el : Thread.currentThread().getStackTrace()) {
-                    String cn = el.getClassName();
-                    if (cn.startsWith("java.") || cn.startsWith("jdk.") || cn.startsWith("sun.")
-                            || cn.equals(SleepManager.class.getName())) {
-                        continue;
-                    }
-                    if (added > 0) trace.append(" <- ");
-                    trace.append(cn).append(".").append(el.getMethodName()).append(":").append(el.getLineNumber());
-                    if (++added >= 12) break;
-                }
-                plugin.getLogger().warning("[StrawBedDebug] " + player.getName()
-                        + " left STRAW_BED after " + elapsed + "ms"
-                        + " (world=" + player.getWorld().getName()
-                        + ", time=" + (player.getWorld().getTime() % 24000L)
-                        + ", sleepingIgnored=" + player.isSleepingIgnored()
-                        + ", bedNow=" + (event.getBed() != null ? event.getBed().getType() : "null")
-                        + ") trace: " + trace);
+        if (!player.isOnline() || player.isDead() || player.getGameMode() == GameMode.SPECTATOR) return;
+        if (!isStrawBedIntact(bed)) return;
+
+        if (isLivingEntityTickBedCheck()) {
+            event.setCancelled(true);
+        }
+    }
+
+    private static boolean isStrawBedIntact(Block bed) {
+        BlockData data = bed.getBlockData();
+        if (data instanceof Bed bedData) {
+            BlockFace dir = bedData.getPart() == Bed.Part.HEAD
+                    ? bedData.getFacing().getOppositeFace()
+                    : bedData.getFacing();
+            return "STRAW_BED".equals(bed.getRelative(dir).getType().name());
+        }
+        // Fallback if CraftBlockData for STRAW_BED does not implement Bed
+        for (BlockFace face : new BlockFace[]{BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST}) {
+            if ("STRAW_BED".equals(bed.getRelative(face).getType().name())) {
+                return true;
             }
         }
-        unmarkSleeping(player);
+        return false;
+    }
+
+    private static boolean isLivingEntityTickBedCheck() {
+        return STACK_WALKER.walk(frames -> {
+            boolean sawStopSleeping = false;
+            boolean sawLivingTick = false;
+            int checked = 0;
+            for (StackWalker.StackFrame f : (Iterable<StackWalker.StackFrame>) frames::iterator) {
+                if (++checked > 20) break;
+                String cls = f.getClassName();
+                String m = f.getMethodName();
+                if (m.equals("hurtServer") || m.equals("die") || m.equals("handlePlayerCommand") || m.equals("wakeup")) {
+                    return false;
+                }
+                if (m.equals("stopSleeping") && (cls.endsWith(".Player") || cls.endsWith(".LivingEntity"))) {
+                    sawStopSleeping = true;
+                } else if (m.equals("tick") && cls.endsWith(".LivingEntity")) {
+                    sawLivingTick = true;
+                    break;
+                }
+            }
+            return sawStopSleeping && sawLivingTick;
+        });
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBedLeave(PlayerBedLeaveEvent event) {
+        unmarkSleeping(event.getPlayer());
     }
 
     private static volatile Method timeSkipReasonMethod;
