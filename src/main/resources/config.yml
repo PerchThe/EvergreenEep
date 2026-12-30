@@ -7,10 +7,12 @@ afk:
   positive-value: 'ᶻᶻᶻ'
 
 mob-no-target: true
-allow-skip-storm: false
+allow-skip-rain: true
+allow-skip-storm: true
 
 messages:
   players-sleeping: '&8» &7%sleeping%/%required% sleeping to skip this night!'
+  players-sleeping-storm: '&8» &7%sleeping%/%required% sleeping to skip this thunderstorm!'
   night-skipped-title: ''
   night-skipped-subtitle: ''
   storm-sleep-blocked: '&8» &cYou cannot sleep to skip a thunderstorm!'
@@ -22,9 +24,13 @@ worlds:
     min-players: 1
     skip-delay-seconds: 3
     reset-time-since-rest: true
+    allow-skip-rain: true
+    allow-skip-storm: false
   resource:
     enabled: true
     percentage-required: 0.30
     min-players: 1
     skip-delay-seconds: 3
     reset-time-since-rest: false
+    allow-skip-rain: true
+    allow-skip-storm: true

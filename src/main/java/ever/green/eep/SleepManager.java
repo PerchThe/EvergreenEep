@@ -45,7 +45,9 @@ public class SleepManager implements Listener {
             double percentageRequired,
             int minPlayers,
             int skipDelaySeconds,
-            boolean resetTimeSinceRest
+            boolean resetTimeSinceRest,
+            boolean allowSkipRain,
+            boolean allowSkipStorm
     ) {}
 
     private final EvergreenEep plugin;
@@ -67,9 +69,11 @@ public class SleepManager implements Listener {
     private String afkPlaceholder = "%jetsantiafkpro_isafk%";
     private String afkPositive = "ᶻᶻᶻ";
     private boolean mobNoTarget = true;
-    private boolean allowSkipStorm = false;
+    private boolean allowSkipRain = true;
+    private boolean allowSkipStorm = true;
 
     private String msgPlayersSleeping;
+    private String msgPlayersSleepingStorm;
     private String msgNightSkippedTitle;
     private String msgNightSkippedSubtitle;
     private String msgStormBlocked;
@@ -130,9 +134,11 @@ public class SleepManager implements Listener {
         this.afkPlaceholder = cfg.getString("afk.placeholder", "%jetsantiafkpro_isafk%");
         this.afkPositive = cfg.getString("afk.positive-value", "ᶻᶻᶻ");
         this.mobNoTarget = cfg.getBoolean("mob-no-target", true);
-        this.allowSkipStorm = cfg.getBoolean("allow-skip-storm", false);
+        this.allowSkipRain = cfg.getBoolean("allow-skip-rain", true);
+        this.allowSkipStorm = cfg.getBoolean("allow-skip-storm", true);
 
         this.msgPlayersSleeping = cfg.getString("messages.players-sleeping", "&8» &7%sleeping%/%required% sleeping to skip this night!");
+        this.msgPlayersSleepingStorm = cfg.getString("messages.players-sleeping-storm", "&8» &7%sleeping%/%required% sleeping to skip this thunderstorm!");
         this.msgNightSkippedTitle = cfg.getString("messages.night-skipped-title", "&7Night skipped!");
         this.msgNightSkippedSubtitle = cfg.getString("messages.night-skipped-subtitle", "");
         this.msgStormBlocked = cfg.getString("messages.storm-sleep-blocked", "&8» &cYou cannot sleep to skip a thunderstorm!");
@@ -145,12 +151,20 @@ public class SleepManager implements Listener {
                 double pct = Math.max(0.0, w.getDouble("percentage-required", 0.15));
                 int minPlayers = Math.max(1, w.getInt("min-players", 1));
                 int skipDelay = Math.max(0, w.getInt("skip-delay-seconds", 3));
+                boolean worldAllowRain = w.contains("allow-skip-rain")
+                        ? w.getBoolean("allow-skip-rain", this.allowSkipRain)
+                        : this.allowSkipRain;
+                boolean worldAllowStorm = w.contains("allow-skip-storm")
+                        ? w.getBoolean("allow-skip-storm", this.allowSkipStorm)
+                        : this.allowSkipStorm;
                 worldSettings.put(worldName.toLowerCase(Locale.ENGLISH), new WorldSettings(
                         w.getBoolean("enabled", true),
                         pct,
                         minPlayers,
                         skipDelay,
-                        w.getBoolean("reset-time-since-rest", true)
+                        w.getBoolean("reset-time-since-rest", true),
+                        worldAllowRain,
+                        worldAllowStorm
                 ));
             }
         }
@@ -176,6 +190,12 @@ public class SleepManager implements Listener {
         long start = world.hasStorm() ? STORM_NIGHT_START : NIGHT_START;
         long end = world.hasStorm() ? STORM_NIGHT_END : NIGHT_END;
         return time >= start && time < end;
+    }
+
+    public boolean canSleepNow(World world, WorldSettings ws) {
+        if (world == null || ws == null) return false;
+        if (isNight(world)) return true;
+        return ws.allowSkipStorm() && world.isThundering();
     }
 
     private boolean isExempt(Player player) {
@@ -228,8 +248,8 @@ public class SleepManager implements Listener {
         if (ws == null) return;
         if (animationTasks.containsKey(world.getUID())) return;
 
-        // Only count sleeping during nighttime (works even during thunderstorms!)
-        if (!isNight(world)) return;
+        // Count sleeping during nighttime, or during daytime thunderstorms in worlds where storm-skipping is enabled
+        if (!canSleepNow(world, ws)) return;
 
         Set<UUID> sleepers = getWorldSleepers(world);
         if (!sleepers.add(player.getUniqueId())) return;
@@ -237,8 +257,10 @@ public class SleepManager implements Listener {
         int count = sleepers.size();
         int required = getRequiredSleepers(world, ws);
 
-        if (msgPlayersSleeping != null && !msgPlayersSleeping.isEmpty()) {
-            Component msg = EvergreenEep.color(msgPlayersSleeping
+        boolean daytimeStorm = !isNight(world) && world.isThundering();
+        String template = daytimeStorm ? msgPlayersSleepingStorm : msgPlayersSleeping;
+        if (template != null && !template.isEmpty()) {
+            Component msg = EvergreenEep.color(template
                     .replace("%sleeping%", String.valueOf(count))
                     .replace("%required%", String.valueOf(required))
                     .replace("%player%", player.getName()));
@@ -271,7 +293,7 @@ public class SleepManager implements Listener {
         if (animationTasks.containsKey(wid)) return;
 
         WorldSettings ws = getSettings(world);
-        if (ws == null || !isNight(world)) {
+        if (ws == null || !canSleepNow(world, ws)) {
             BukkitTask pending = pendingDelayTasks.remove(wid);
             if (pending != null) pending.cancel();
             sleepersByWorld.remove(wid);
@@ -301,7 +323,7 @@ public class SleepManager implements Listener {
         long delayTicks = Math.max(0L, ws.skipDelaySeconds() * 20L);
         BukkitTask task = Bukkit.getScheduler().runTaskLater(plugin, () -> {
             pendingDelayTasks.remove(wid);
-            if (!isNight(world)) return;
+            if (!canSleepNow(world, ws)) return;
             Set<UUID> sleepers = getWorldSleepers(world);
             if (sleepers.isEmpty() || sleepers.size() < getRequiredSleepers(world, ws)) return;
             startNightSkipAnimation(world, ws, new ArrayList<>(sleepers));
@@ -309,15 +331,76 @@ public class SleepManager implements Listener {
         pendingDelayTasks.put(wid, task);
     }
 
+    private void finishWeatherAfterSkip(World world, WorldSettings ws, boolean wasStorm, boolean wasThundering, int weatherDuration, int thunderDuration) {
+        if (wasThundering) {
+            if (ws.allowSkipStorm()) {
+                world.setThundering(false);
+                world.setStorm(false);
+            } else {
+                world.setStorm(true);
+                world.setWeatherDuration(Math.max(weatherDuration, 200));
+                world.setThundering(true);
+                world.setThunderDuration(Math.max(thunderDuration, 200));
+            }
+        } else if (wasStorm) {
+            if (ws.allowSkipRain()) {
+                world.setStorm(false);
+                world.setThundering(false);
+            } else {
+                world.setStorm(true);
+                world.setWeatherDuration(Math.max(weatherDuration, 200));
+            }
+        }
+    }
+
+    private void wakeWorldSleepers(World world, WorldSettings ws, List<UUID> participatingSleepers) {
+        UUID wid = world.getUID();
+        if (ws.resetTimeSinceRest()) {
+            for (UUID uid : participatingSleepers) {
+                Player p = Bukkit.getPlayer(uid);
+                if (p != null && p.isOnline()) {
+                    p.setStatistic(Statistic.TIME_SINCE_REST, 0);
+                }
+            }
+        }
+
+        Title title = Title.title(
+                EvergreenEep.color(msgNightSkippedTitle),
+                EvergreenEep.color(msgNightSkippedSubtitle),
+                Title.Times.times(Duration.ofMillis(250), Duration.ofMillis(1200), Duration.ofMillis(400))
+        );
+        Set<UUID> toWake = new HashSet<>(participatingSleepers);
+        Set<UUID> currentSleepers = sleepersByWorld.get(wid);
+        if (currentSleepers != null) toWake.addAll(currentSleepers);
+
+        for (Player wp : world.getPlayers()) {
+            if (wp.isSleeping()) wp.wakeup(false);
+            if (gSitBridge != null && toWake.contains(wp.getUniqueId())) {
+                gSitBridge.wakeUp(wp);
+            }
+            if (msgNightSkippedTitle != null && !msgNightSkippedTitle.isEmpty()) {
+                wp.showTitle(title);
+            }
+        }
+    }
+
     private void startNightSkipAnimation(World world, WorldSettings ws, List<UUID> participatingSleepers) {
         UUID wid = world.getUID();
         if (animationTasks.containsKey(wid)) return;
 
-        // Snapshot storm state so night-skip NEVER clears thunderstorms/rain when allow-skip-storm is false
+        // Snapshot weather state so rain/thunderstorm skipping respects per-world config cleanly
         final boolean wasStorm = world.hasStorm();
         final boolean wasThundering = world.isThundering();
         final int weatherDuration = world.getWeatherDuration();
         final int thunderDuration = world.getThunderDuration();
+
+        // Daytime thunderstorm skip in worlds with allow-skip-storm: true — clear the storm and wake sleepers
+        if (!isNight(world) && wasThundering && ws.allowSkipStorm()) {
+            finishWeatherAfterSkip(world, ws, wasStorm, wasThundering, weatherDuration, thunderDuration);
+            wakeWorldSleepers(world, ws, participatingSleepers);
+            sleepersByWorld.remove(wid);
+            return;
+        }
 
         // Support smooth animation during storm-night ticks (12010..12541) without instant snapping
         final long startTime = world.getTime() % 24000L;
@@ -339,50 +422,9 @@ public class SleepManager implements Listener {
             public void run() {
                 long cur = world.getTime() % 24000L;
                 if (cur < nightStart || cur + ticksPerStep >= 24000L) {
-                    // Finish morning transition cleanly WITHOUT touching storm state
                     world.setTime(0L);
-                    if (!allowSkipStorm) {
-                        if (wasStorm) {
-                            world.setStorm(true);
-                            world.setWeatherDuration(Math.max(weatherDuration, 200));
-                        }
-                        if (wasThundering) {
-                            world.setThundering(true);
-                            world.setThunderDuration(Math.max(thunderDuration, 200));
-                        }
-                    } else {
-                        world.setThundering(false);
-                        world.setStorm(false);
-                    }
-
-                    if (ws.resetTimeSinceRest()) {
-                        for (UUID uid : participatingSleepers) {
-                            Player p = Bukkit.getPlayer(uid);
-                            if (p != null && p.isOnline()) {
-                                p.setStatistic(Statistic.TIME_SINCE_REST, 0);
-                            }
-                        }
-                    }
-
-                    // Wake up bed sleepers & /eep (GSit) sleepers, and show title if configured
-                    Title title = Title.title(
-                            EvergreenEep.color(msgNightSkippedTitle),
-                            EvergreenEep.color(msgNightSkippedSubtitle),
-                            Title.Times.times(Duration.ofMillis(250), Duration.ofMillis(1200), Duration.ofMillis(400))
-                    );
-                    Set<UUID> toWake = new HashSet<>(participatingSleepers);
-                    Set<UUID> currentSleepers = sleepersByWorld.get(wid);
-                    if (currentSleepers != null) toWake.addAll(currentSleepers);
-
-                    for (Player wp : world.getPlayers()) {
-                        if (wp.isSleeping()) wp.wakeup(false);
-                        if (gSitBridge != null && toWake.contains(wp.getUniqueId())) {
-                            gSitBridge.wakeUp(wp);
-                        }
-                        if (msgNightSkippedTitle != null && !msgNightSkippedTitle.isEmpty()) {
-                            wp.showTitle(title);
-                        }
-                    }
+                    finishWeatherAfterSkip(world, ws, wasStorm, wasThundering, weatherDuration, thunderDuration);
+                    wakeWorldSleepers(world, ws, participatingSleepers);
 
                     sleepersByWorld.remove(wid);
                     animationTasks.remove(wid);
@@ -403,8 +445,8 @@ public class SleepManager implements Listener {
         WorldSettings ws = getSettings(world);
         if (ws == null) return;
 
-        // Block daytime thunderstorm sleeping so storms can never be skipped by sleeping
-        if (!allowSkipStorm && !isNight(world) && world.isThundering()) {
+        // Block daytime thunderstorm sleeping in worlds where thunderstorm skipping is disabled (e.g. Nest)
+        if (!ws.allowSkipStorm() && !isNight(world) && world.isThundering()) {
             event.setCancelled(true);
             if (msgStormBlocked != null && !msgStormBlocked.isEmpty()) {
                 player.sendMessage(EvergreenEep.color(msgStormBlocked));
